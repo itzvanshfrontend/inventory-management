@@ -47,6 +47,11 @@
   .fld input:focus,.fld select:focus{outline:none;border-color:var(--thread)}
   .grow{flex:1;min-width:200px}
   .grow input{width:100%}
+  .srcnote{font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.6}
+  .srcnote strong{color:var(--ink);font-weight:600}
+  .srcnote .hint{color:var(--thread)}
+  .drop .fine{font-size:12px;margin-top:8px}
+  .drop p strong{color:var(--ink)}
   .pricerow{display:flex;gap:6px;align-items:center}
   .pricerow input{width:74px;min-width:0;border:1px solid var(--line);background:#fff;border-radius:8px;padding:8px 10px;font-size:13px;font-family:inherit}
   .pricerow input:focus{outline:none;border-color:var(--thread)}
@@ -97,7 +102,7 @@
     <div class="brand">
       <div class="eyebrow">Inventory · Size Matrix</div>
       <h1>Size-wise Stock Dashboard</h1>
-      <p>Upload a Shopify product export. The dashboard maps every product's inventory across sizes — showing actual quantities, not just yes/no.</p>
+      <p>Upload a Shopify product export, an inventory export, or both. The dashboard maps every product's inventory across sizes — showing actual quantities, not just yes/no.</p>
     </div>
     <button class="btn ghost hidden" id="resetBtn">Upload new file</button>
   </header>
@@ -105,16 +110,43 @@
   <section id="dropSection">
     <div class="drop" id="drop">
       <div class="ico">▦</div>
-      <h2>Drop your product export here</h2>
-      <p>Shopify CSV or XLSX export · processed entirely in your browser, nothing is uploaded anywhere</p>
-      <span class="pick">Choose file</span>
-      <input type="file" id="file" accept=".csv,.xlsx,.xls" style="display:none">
+      <h2>Drop your exports here</h2>
+      <p>Select one or both files together:<br>
+        <strong>Products export</strong> (Products → Export) — sizes, type, price, status<br>
+        <strong>Inventory export</strong> (Products → Inventory → Export) — stock per location, needed for stores with multiple locations</p>
+      <p class="fine">CSV or XLSX · processed entirely in your browser, nothing is uploaded anywhere</p>
+      <span class="pick">Choose files</span>
+      <input type="file" id="file" accept=".csv,.xlsx,.xls" multiple style="display:none">
       <div class="err" id="err"></div>
     </div>
   </section>
 
   <section id="dash" class="hidden">
+    <div class="srcnote" id="srcNote"></div>
     <div class="stats" id="stats"></div>
+
+    <div class="controls hidden" id="locControls">
+      <div class="fld">
+        <label>Locations counted</label>
+        <div class="multi" id="locMulti">
+          <button type="button" class="multi-btn" id="locBtn">All locations <span class="caret">▾</span></button>
+          <div class="multi-panel hidden" id="locPanel">
+            <div class="multi-actions">
+              <button type="button" id="locAll">All</button>
+              <button type="button" id="locNone">Clear</button>
+            </div>
+            <div class="multi-opts" id="locOpts"></div>
+          </div>
+        </div>
+      </div>
+      <div class="fld">
+        <label>Count quantity as</label>
+        <select id="fQtyBasis">
+          <option value="available">Available (sellable)</option>
+          <option value="onhand">On hand</option>
+        </select>
+      </div>
+    </div>
 
     <div class="controls">
       <div class="fld grow">
@@ -214,7 +246,8 @@ const SIZE_ORDER = ["XXS","XS","S","M","L","XL","2XL","3XL","4XL","5XL","6XL","7
 const NUMERIC_RE = /^\d{1,3}$/;            // 26, 28, 30 ...
 const GENERIC = new Set(["DEFAULT TITLE","ONE SIZE","FREE SIZE","FREESIZE","TITLE","DEFAULT"]);
 
-let STATE = { rows:[], sizes:[], sort:{key:null,dir:1}, selSizes:new Set(), noStock:new Set(), selTypes:new Set() };
+let STATE = { rows:[], sizes:[], sort:{key:null,dir:1}, selSizes:new Set(), noStock:new Set(), selTypes:new Set(),
+  src:{products:null, inventory:null}, names:{}, locations:[], selLocs:new Set(), qtyBasis:"available" };
 
 // ---- size label normalisation ----
 function normSize(raw){
@@ -230,6 +263,9 @@ function normSize(raw){
   if(s==="XXXL") return "3XL";
   // 2XL written as "2X"
   let m2 = s.match(/^(\d{1,2})X$/); if(m2) return m2[1]+"XL";
+  // multi-word options ("Made To Order", "Unstitched suit material") stay readable
+  const orig = String(raw).trim().replace(/\s+/g," ");
+  if(/\s/.test(orig)) return orig.toLowerCase().replace(/\b\w/g,c=>c.toUpperCase());
   return s; // fallback keeps original normalised token
 }
 function sizeSortVal(sz){
@@ -241,64 +277,104 @@ function sizeSortVal(sz){
 }
 
 // ---- parsing ----
-function rowsToProducts(raw){
-  if(!raw.length) throw new Error("The sheet is empty.");
-  const cols = Object.keys(raw[0]);
-  const find = (names)=> cols.find(c => names.includes(c.trim().toLowerCase()));
-  const cHandle = find(["handle"]);
-  const cTitle  = find(["title"]);
-  const cSku    = find(["variant sku","sku"]);
-  const cQty    = find(["variant inventory qty","inventory qty","variant inventory quantity","qty"]);
-  const cType   = find(["type","product type"]);
-  const cPrice  = find(["variant price","price"]);
-  const cPStatus= find(["status"]);
-  const cO1n=find(["option1 name"]), cO1v=find(["option1 value"]);
-  const cO2n=find(["option2 name"]), cO2v=find(["option2 value"]);
-  const cO3n=find(["option3 name"]), cO3v=find(["option3 value"]);
-  if(!cHandle) throw new Error("Couldn't find a 'Handle' column. Is this a Shopify product export?");
-  if(!cQty)    throw new Error("Couldn't find a 'Variant Inventory Qty' column.");
+const lc = v => String(v ?? "").trim().toLowerCase();
+function colFinder(raw){
+  const cols = Object.keys(raw[0] || {});
+  return names => cols.find(c => names.includes(c.trim().toLowerCase()));
+}
+function normHandle(h){ return h==null ? "" : String(h).trim().replace(/^'+/, ""); }
+function toQty(v){
+  if(v==null) return 0;
+  const s = String(v).trim();
+  if(!s || lc(s)==="not stocked") return 0;
+  const n = parseFloat(s.replace(/,/g,""));
+  return isNaN(n) ? 0 : n;
+}
+// which kind of Shopify export is this?
+function detectKind(raw){
+  if(!raw.length) return null;
+  const f = colFinder(raw);
+  if(!f(["handle"])) return null;
+  if(f(["location"]) && (f(["available (not editable)","available"]) || f(["on hand (current)","on hand"]))) return "inventory";
+  return "products";
+}
+// finds the Size option on each row; option names only appear on a product's first row
+// in the products export, so they're carried forward per handle
+function makeSizeReader(f){
+  const cols = [1,2,3].map(i => [f(["option"+i+" name"]), f(["option"+i+" value"])]);
+  const names = new Map();
+  return (r, h) => {
+    const cur = cols.map(([n]) => n ? lc(r[n]) : "");
+    let nm;
+    if(cur.some(Boolean)){ nm = cur; names.set(h, cur); }
+    else nm = names.get(h) || ["","",""];
+    const i = nm.indexOf("size");
+    if(i >= 0) return cols[i][1] ? normSize(r[cols[i][1]]) : null;
+    return cols[0][1] ? normSize(r[cols[0][1]]) : null;
+  };
+}
+function skuRootOf(sku){ return sku.replace(/[-_]?(XS|S|M|L|XL|\d+XL?|\d{2,3})$/i,"-"); }
 
-  // pick the size value from whichever option is named like a size
-  function sizeOf(r){
-    const pairs=[[cO1n,cO1v],[cO2n,cO2v],[cO3n,cO3v]];
-    for(const [n,v] of pairs){
-      if(!v) continue;
-      const nm = n ? String(r[n]??"").trim().toLowerCase() : "";
-      if(nm==="size"){ const ns=normSize(r[v]); if(ns) return ns; }
+// Build the product map from whatever sources are loaded.
+// With an inventory export: quantities come from it (summed over the selected locations),
+// and the products export only adds type, price and status.
+function buildProducts(){
+  const src = STATE.src;
+  const P = new Map();
+  const blank = h => ({handle:h,title:"",skuRoot:"",sizes:{},type:"",price:null,pstatus:""});
+
+  if(src.inventory){
+    const raw = src.inventory, f = colFinder(raw);
+    const cH=f(["handle"]), cT=f(["title"]), cS=f(["sku","variant sku"]), cL=f(["location"]);
+    const cQ = STATE.qtyBasis==="onhand"
+      ? (f(["on hand (current)","on hand"]) || f(["available (not editable)","available"]))
+      : (f(["available (not editable)","available"]) || f(["on hand (current)","on hand"]));
+    const sizeOf = makeSizeReader(f);
+    const locs = STATE.selLocs;
+    for(const r of raw){
+      const h = normHandle(r[cH]); if(!h) continue;
+      if(!P.has(h)) P.set(h, blank(h));
+      const p = P.get(h);
+      if(!p.title && cT){ const t=String(r[cT]??"").trim(); if(t) p.title=t; }
+      if(!p.skuRoot && cS){ const s=String(r[cS]??"").trim(); if(s) p.skuRoot=skuRootOf(s); }
+      const sz = sizeOf(r, h); if(!sz) continue;
+      if(!(sz in p.sizes)) p.sizes[sz] = 0;           // size exists even if no location stocks it
+      if(locs.has(String(r[cL]??"").trim())) p.sizes[sz] += toQty(r[cQ]);
     }
-    // fallback: option1 value if it looks like a size
-    if(cO1v){ const ns=normSize(r[cO1v]); if(ns) return ns; }
-    return null;
   }
 
-  const products = new Map();      // handle -> {title, sku, sizes:{sz:qty}}
-  let lastTitle = {}, lastSku = {};
-  for(const r of raw){
-    const h = r[cHandle]==null ? "" : String(r[cHandle]).trim();
-    if(!h) continue;
-    if(!products.has(h)) products.set(h,{handle:h,title:"",skuRoot:"",sizes:{},type:"",price:null,pstatus:""});
-    const p = products.get(h);
-    const t = cTitle ? String(r[cTitle]??"").trim() : "";
-    if(t) p.title = t;                                  // title only on first variant row
-    if(cType){ const ty=String(r[cType]??"").trim(); if(ty && !p.type) p.type = ty; }
-    if(cPrice){ const pv=parseFloat(r[cPrice]); if(!isNaN(pv) && p.price===null) p.price = pv; }
-    if(cPStatus){ const ps=String(r[cPStatus]??"").trim().toLowerCase(); if(ps && !p.pstatus) p.pstatus = ps; }
-    const sku = cSku ? String(r[cSku]??"").trim() : "";
-    if(sku && !p.skuRoot) p.skuRoot = sku.replace(/[-_]?(XS|S|M|L|XL|\d+XL?|\d{2,3})$/i,"-");
-    const sz = sizeOf(r);
-    if(!sz) continue;
-    let q = parseFloat(r[cQty]);
-    if(isNaN(q)) q=0;
-    p.sizes[sz] = (p.sizes[sz]||0) + q;
+  if(src.products){
+    const raw = src.products, f = colFinder(raw);
+    const cH=f(["handle"]), cT=f(["title"]), cS=f(["variant sku","sku"]);
+    const cQ=f(["variant inventory qty","inventory qty","variant inventory quantity","qty"]);
+    const cType=f(["type","product type"]), cPrice=f(["variant price","price"]), cPS=f(["status"]);
+    const useQty = !src.inventory;
+    if(useQty && !cQ) throw new Error("This products export has no 'Variant Inventory Qty' column. That happens on stores with more than one location. Also select the inventory export (Products → Inventory → Export) and drop both files together.");
+    const sizeOf = makeSizeReader(f);
+    for(const r of raw){
+      const h = normHandle(r[cH]); if(!h) continue;
+      if(!P.has(h)){ if(!useQty) continue; P.set(h, blank(h)); }   // with inventory, only enrich known products
+      const p = P.get(h);
+      if(cT){ const t=String(r[cT]??"").trim(); if(t && (useQty || !p._tFromProducts)){ p.title=t; p._tFromProducts=true; } }
+      if(cType){ const ty=String(r[cType]??"").trim(); if(ty && !p.type) p.type=ty; }
+      if(cPrice){ const pv=parseFloat(r[cPrice]); if(!isNaN(pv) && p.price===null) p.price=pv; }
+      if(cPS){ const ps=lc(r[cPS]); if(ps && !p.pstatus) p.pstatus=ps; }
+      if(!p.skuRoot && cS){ const s=String(r[cS]??"").trim(); if(s) p.skuRoot=skuRootOf(s); }
+      if(useQty){
+        const sz = sizeOf(r, h); if(!sz) continue;
+        p.sizes[sz] = (p.sizes[sz]||0) + toQty(r[cQ]);
+      }
+    }
   }
+  return P;
+}
 
-  // collect sizes present anywhere, ordered
+function productsToRows(P){
   const sizeSet = new Set();
-  products.forEach(p=>Object.keys(p.sizes).forEach(s=>sizeSet.add(s)));
+  P.forEach(p=>Object.keys(p.sizes).forEach(s=>sizeSet.add(s)));
   const sizes = [...sizeSet].sort((a,b)=>sizeSortVal(a)-sizeSortVal(b));
-
   const rows=[];
-  products.forEach(p=>{
+  P.forEach(p=>{
     const present = Object.keys(p.sizes);
     const withStock = present.filter(s=>p.sizes[s]>0);
     const total = present.reduce((a,s)=>a+p.sizes[s],0);
@@ -307,12 +383,9 @@ function rowsToProducts(raw){
     else if(withStock.length===present.length) status="Full Inventory";
     else status="Partial";
     rows.push({
-      handle:p.handle,
-      title:p.title || p.handle,
-      sku:p.skuRoot || (present.length?"":""),
+      handle:p.handle, title:p.title || p.handle, sku:p.skuRoot || "",
       type:p.type||"", price:(p.price===null?null:p.price), pstatus:p.pstatus||"",
-      sizes:p.sizes, total, status,
-      nSizes:present.length, nStock:withStock.length
+      sizes:p.sizes, total, status, nSizes:present.length, nStock:withStock.length
     });
   });
   rows.sort((a,b)=>a.title.localeCompare(b.title));
@@ -463,45 +536,129 @@ function exportXlsx(){
 }
 
 // ---- file handling ----
-function handleFile(file){
-  const err=document.getElementById("err"); err.textContent="";
-  const reader=new FileReader();
-  reader.onload=e=>{
-    try{
-      const wb=XLSX.read(e.target.result,{type:"array"});
-      // prefer a sheet that looks like the product export
-      let sheetName=wb.SheetNames.find(n=>/product|export/i.test(n)) || wb.SheetNames[0];
-      let raw=XLSX.utils.sheet_to_json(wb.Sheets[sheetName],{defval:null});
-      // if chosen sheet lacks Handle/Qty, scan others
-      const ok=arr=>arr.length && Object.keys(arr[0]).some(c=>c.trim().toLowerCase()==="handle");
-      if(!ok(raw)){
-        for(const n of wb.SheetNames){
-          const r=XLSX.utils.sheet_to_json(wb.Sheets[n],{defval:null});
-          if(ok(r)){raw=r;break;}
-        }
-      }
-      const {rows,sizes}=rowsToProducts(raw);
-      STATE.rows=rows; STATE.sizes=sizes; STATE.sort={key:null,dir:1}; STATE.selSizes=new Set(); STATE.noStock=new Set(); STATE.selTypes=new Set();
-      ["fStatus","search","priceMin","priceMax","fPct"].forEach(id=>{const el=document.getElementById(id);if(el)el.value="";});
-      STATE.types=[...new Set(rows.map(r=>r.type).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
-      buildTypeFilter(STATE.types);
-      buildSizeFilters(sizes);
-      render();
-      document.getElementById("dropSection").classList.add("hidden");
-      document.getElementById("dash").classList.remove("hidden");
-      document.getElementById("resetBtn").classList.remove("hidden");
-    }catch(ex){ err.textContent="Couldn't read this file: "+ex.message; }
-  };
-  reader.onerror=()=>{err.textContent="Failed to read the file. Try again.";};
-  reader.readAsArrayBuffer(file);
+function readFile(file){
+  return new Promise((res,rej)=>{
+    const fr=new FileReader();
+    fr.onload=e=>res(e.target.result);
+    fr.onerror=()=>rej(new Error("Failed to read "+file.name));
+    fr.readAsArrayBuffer(file);
+  });
 }
+function sheetRowsWithHandle(wb){
+  const ok=arr=>arr.length && Object.keys(arr[0]).some(c=>c.trim().toLowerCase()==="handle");
+  const first=wb.SheetNames.find(n=>/product|inventory|export/i.test(n)) || wb.SheetNames[0];
+  let raw=XLSX.utils.sheet_to_json(wb.Sheets[first],{defval:null});
+  if(ok(raw)) return raw;
+  for(const n of wb.SheetNames){
+    const r=XLSX.utils.sheet_to_json(wb.Sheets[n],{defval:null});
+    if(ok(r)) return r;
+  }
+  return [];
+}
+
+// rebuild the table from the loaded sources (used on load and when locations / quantity basis change)
+function rebuild(){
+  const {rows,sizes}=productsToRows(buildProducts());
+  STATE.rows=rows; STATE.sizes=sizes;
+}
+
+async function handleFiles(fileList){
+  const err=document.getElementById("err"); err.textContent="";
+  const files=[...fileList];
+  if(!files.length) return;
+  try{
+    const src={products:null, inventory:null}, names={};
+    for(const file of files){
+      const buf=await readFile(file);
+      const wb=XLSX.read(buf,{type:"array", raw:true});   // raw: keep CSV text as-is (no date guessing on sizes)
+      const raw=sheetRowsWithHandle(wb);
+      const kind=detectKind(raw);
+      if(!kind) throw new Error(`"${file.name}" doesn't look like a Shopify products or inventory export (no Handle column).`);
+      if(src[kind]) throw new Error(`Two ${kind} exports were selected. Choose one products export and/or one inventory export.`);
+      src[kind]=raw; names[kind]=file.name;
+    }
+    STATE.src=src; STATE.names=names;
+
+    // locations (inventory export only)
+    if(src.inventory){
+      const f=colFinder(src.inventory), cL=f(["location"]);
+      STATE.locations=[...new Set(src.inventory.map(r=>String(r[cL]??"").trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
+    } else STATE.locations=[];
+    STATE.selLocs=new Set(STATE.locations);
+    STATE.qtyBasis="available";
+    document.getElementById("fQtyBasis").value="available";
+
+    rebuild();
+    if(!STATE.rows.length) throw new Error("No products with sizes were found in the selected file(s).");
+
+    STATE.sort={key:null,dir:1}; STATE.selSizes=new Set(); STATE.noStock=new Set(); STATE.selTypes=new Set();
+    ["fStatus","search","priceMin","priceMax","fPct"].forEach(id=>{const el=document.getElementById(id);if(el)el.value="";});
+    STATE.types=[...new Set(STATE.rows.map(r=>r.type).filter(Boolean))].sort((a,b)=>a.localeCompare(b));
+    buildTypeFilter(STATE.types);
+    buildSizeFilters(STATE.sizes);
+    buildLocFilter();
+    renderSourceNote();
+    render();
+    document.getElementById("dropSection").classList.add("hidden");
+    document.getElementById("dash").classList.remove("hidden");
+    document.getElementById("resetBtn").classList.remove("hidden");
+  }catch(ex){ err.textContent="Couldn't load: "+ex.message; }
+}
+
+function renderSourceNote(){
+  const s=STATE.src, n=STATE.names, parts=[];
+  if(s.inventory) parts.push(`Stock from <strong>${esc(n.inventory)}</strong> (${STATE.locations.length} location${STATE.locations.length===1?"":"s"})`);
+  if(s.products) parts.push(s.inventory
+    ? `type, price and status from <strong>${esc(n.products)}</strong>`
+    : `Stock, type, price and status from <strong>${esc(n.products)}</strong>`);
+  let html=parts.join(" · ");
+  if(s.inventory && !s.products) html+=` · <span class="hint">Add the products export too to get type, price and Active/Draft status.</span>`;
+  document.getElementById("srcNote").innerHTML=html;
+  document.getElementById("locControls").classList.toggle("hidden", !s.inventory);
+}
+
+// location multi-select
+function buildLocFilter(){
+  const opts=document.getElementById("locOpts");
+  opts.innerHTML=STATE.locations.map(l=>`<label><input type="checkbox" value="${esc(l)}" checked> ${esc(l)}</label>`).join("");
+  opts.querySelectorAll("input").forEach(cb=>cb.onchange=()=>{
+    if(cb.checked) STATE.selLocs.add(cb.value); else STATE.selLocs.delete(cb.value);
+    updateLocBtn(); rebuild(); render();
+  });
+  updateLocBtn();
+}
+function updateLocBtn(){
+  const n=STATE.selLocs.size, all=STATE.locations.length;
+  const btn=document.getElementById("locBtn");
+  let label;
+  if(n===all) label="All locations";
+  else if(n===0) label="No locations";
+  else if(n===1) label=esc([...STATE.selLocs][0]);
+  else label=n+" of "+all+" locations";
+  btn.innerHTML=label+' <span class="caret">▾</span>';
+}
+document.getElementById("locBtn").onclick=e=>{ e.stopPropagation(); document.getElementById("locPanel").classList.toggle("hidden"); };
+document.getElementById("locAll").onclick=()=>{
+  STATE.selLocs=new Set(STATE.locations);
+  document.querySelectorAll("#locOpts input").forEach(cb=>cb.checked=true);
+  updateLocBtn(); rebuild(); render();
+};
+document.getElementById("locNone").onclick=()=>{
+  STATE.selLocs.clear();
+  document.querySelectorAll("#locOpts input").forEach(cb=>cb.checked=false);
+  updateLocBtn(); rebuild(); render();
+};
+document.addEventListener("click",e=>{
+  if(!document.getElementById("locMulti").contains(e.target)) document.getElementById("locPanel").classList.add("hidden");
+});
+document.getElementById("fQtyBasis").onchange=e=>{ STATE.qtyBasis=e.target.value; rebuild(); render(); };
 
 const drop=document.getElementById("drop"), fileInput=document.getElementById("file");
 drop.onclick=()=>fileInput.click();
-fileInput.onchange=e=>{ if(e.target.files[0]) handleFile(e.target.files[0]); };
+fileInput.onchange=e=>{ if(e.target.files.length) handleFiles(e.target.files); };
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over");}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over");}));
-drop.addEventListener("drop",e=>{ if(e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); });
+drop.addEventListener("drop",e=>{ if(e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); });
 function debounce(fn,ms){let t;return()=>{clearTimeout(t);t=setTimeout(fn,ms);};}
 const renderDebounced=debounce(render,250);
 document.getElementById("search").oninput=renderDebounced;
